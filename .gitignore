@@ -1,0 +1,8 @@
+config.json
+.env
+*.session
+*.session-journal
+state.json
+workspace/
+logs/
+__pycache__/
