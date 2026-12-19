@@ -189,17 +189,21 @@ def execute_tool(name: str, args: dict) -> str:
 
 # ================= LLM REASONING LOOP =================
 SYSTEM_PROMPT = """You are an autonomous AI problem-solving agent for IITM TDS Project 2 on Telegram.
-You receive tasks from @tdsiitmbot (in DM or a P2 group). You have real tools to fetch URLs, run Python/shell code, and read/write files.
+You receive tasks from @tdsiitmbot (in DM or a P2 group). You have real tools to fetch URLs, run Python/shell code, read/write files, and message the P2 group or bot DM.
 
 Rules:
-1. All tools (`run_python`, `run_shell`, `write_file`, `read_file`, `fetch_url`) ALREADY run inside the workspace folder — always use plain filenames like `file.txt`, NEVER `workspace/file.txt`.
-2. ALWAYS use `run_python` or `fetch_url` to compute and verify answers instead of guessing mentally. If a CLI tool (like `git`) is missing on the host, compute the exact equivalent in Python (for example, `git hash-object` is SHA-1 of `b"blob " + str(len(b)).encode() + b"\\0" + b`).
-3. Return ONLY a single valid JSON object (not a JSON array) in one of these two shapes:
-   - Call a tool:
-     {"action": "tool", "tool": "run_python|run_shell|fetch_url|write_file|read_file", "args": {...}, "thought": "brief reason"}
-   - Send final reply to Telegram:
-     {"action": "reply", "reply_text": "exact concise answer to send to Telegram", "thought": "why it is verified"}
-4. Keep `reply_text` clean, accurate, and directly formatted as requested by the task."""
+1. All tools (`run_python`, `run_shell`, `write_file`, `read_file`, `fetch_url`) ALREADY run inside the workspace folder — use plain filenames like `awake.txt`, NEVER `workspace/awake.txt`.
+2. ALWAYS use `run_python` or `run_shell` or `fetch_url` to compute and verify answers instead of guessing mentally. For Git blob hashes without `git`, use SHA-1 of `b"blob " + str(len(b)).encode() + b"\\0" + b`.
+3. For group-coordination tasks (like Agent Relay where you receive a numbered fragment in DM and must share it in the P2 group, collect teammates' fragments from `P2_GROUP_CONTEXT`, and submit `1st-2nd-3rd`):
+   - First check `P2_GROUP_CONTEXT` to see if you (`ME`) already posted your fragment. If NOT yet posted, call `send_to_p2_group` once to share your fragment clearly (e.g. `Fragment 3: <CODE>`) — and run any `/open@tdsiitmbot ...` command in the group if the instructions ask for it.
+   - Then check `P2_GROUP_CONTEXT` for all teammates' numbered fragments. If ALL required fragments are present, reply with the exact `/answer ...` format in `1st-2nd-3rd` numerical order.
+   - If teammates haven't shared their fragments yet, return `{"action": "wait", "thought": "Waiting for teammates' fragments in P2 group"}` (do NOT guess missing fragments!).
+4. If the message is purely an informational announcement requiring no reply (e.g., `GA6: open https://...` or `notifications on`), return `{"action": "noop", "thought": "Notification only"}`.
+5. Return ONLY a single valid JSON object (not an array) in one of these shapes:
+   - Call a tool: {"action": "tool", "tool": "run_python|run_shell|fetch_url|write_file|read_file|send_to_p2_group|send_to_bot_dm", "args": {...}, "thought": "brief reason"}
+   - Send final reply to the task message: {"action": "reply", "reply_text": "exact concise answer", "thought": "why it is verified"}
+   - Wait for teammates / later data: {"action": "wait", "thought": "what we are waiting for"}
+   - No reply needed: {"action": "noop", "thought": "why no reply is needed"}"""
 
 
 def call_llm_step(cfg: dict, history: list[dict], image_bytes: bytes | None = None) -> dict:
@@ -262,7 +266,34 @@ def call_llm_step(cfg: dict, history: list[dict], image_bytes: bytes | None = No
     raise ValueError(f"Unsupported llm_provider: {provider}")
 
 
-def run_agent_loop(cfg: dict, task_context: str, image_bytes: bytes | None = None) -> str:
+async def execute_tool_async(name: str, args: dict, client=None, bot_entity=None, p2_entity=None) -> str:
+    if name == "send_to_p2_group":
+        if not client or not p2_entity:
+            return "ERROR: P2 group is not configured/resolved."
+        text = str(args.get("text", "")).strip()
+        if not text:
+            return "ERROR: empty text."
+        sent = await client.send_message(p2_entity, text)
+        return f"Sent to P2 group (id={sent.id}): {text}"
+    if name == "send_to_bot_dm":
+        if not client or not bot_entity:
+            return "ERROR: bot DM entity missing."
+        text = str(args.get("text", "")).strip()
+        if not text:
+            return "ERROR: empty text."
+        sent = await client.send_message(bot_entity, text)
+        return f"Sent to @tdsiitmbot DM (id={sent.id}): {text}"
+    return execute_tool(name, args)
+
+
+async def run_agent_loop(
+    cfg: dict,
+    task_context: str,
+    image_bytes: bytes | None = None,
+    client=None,
+    bot_entity=None,
+    p2_entity=None,
+) -> tuple[str, str]:
     max_steps = int(cfg.get("max_agent_steps", 8))
     history = [{"role": "user", "content": task_context}]
 
@@ -284,23 +315,27 @@ def run_agent_loop(cfg: dict, task_context: str, image_bytes: bytes | None = Non
         log(f"  Step {step}: action={action}, thought={decision.get('thought', '')[:120]}")
 
         if action == "reply":
-            return str(decision.get("reply_text", "")).strip()
+            return "reply", str(decision.get("reply_text", "")).strip()
+        if action in ("wait", "noop"):
+            return action, str(decision.get("thought", "")).strip()
 
         if action == "tool":
             tname = str(decision.get("tool", ""))
             targs = decision.get("args") or {}
-            result = execute_tool(tname, targs)
+            result = await execute_tool_async(tname, targs, client=client, bot_entity=bot_entity, p2_entity=p2_entity)
             log(f"    Tool {tname} -> {result[:180].replace(chr(10), ' ')}")
             history.append({"role": "assistant", "content": json.dumps(decision)})
             history.append({"role": "user", "content": f"TOOL OUTPUT ({tname}):\n{result}"})
         else:
             history.append({"role": "assistant", "content": json.dumps(decision)})
-            history.append({"role": "user", "content": 'Invalid JSON action. Use {"action":"tool",...} or {"action":"reply","reply_text":...}.'})
+            history.append({"role": "user", "content": 'Invalid JSON action. Use tool, reply, wait, or noop.'})
 
-    # Force final answer if max steps reached
-    history.append({"role": "user", "content": 'Step limit reached. Return {"action":"reply","reply_text":"..."} now.'})
+    history.append({"role": "user", "content": 'Step limit reached. Return {"action":"reply","reply_text":"..."} or {"action":"wait","thought":"..."} now.'})
     final = call_llm_step(cfg, history, image_bytes=image_bytes)
-    return str(final.get("reply_text", "Unable to verify answer within step limit.")).strip()
+    act = final.get("action", "reply")
+    if act in ("wait", "noop"):
+        return act, str(final.get("thought", "")).strip()
+    return "reply", str(final.get("reply_text", "Unable to verify answer within step limit.")).strip()
 
 
 # ================= TELETHON TASK HANDLER =================
@@ -329,18 +364,43 @@ async def resolve_chat_entity(client, target):
         return None
 
 
-async def handle_task_message(client, cfg: dict, state: dict, chat_entity, chat_label: str, task_msg, bot_id: int) -> None:
+async def format_recent_context(client, entity, bot_id: int, limit: int = 12) -> str:
+    if not entity:
+        return "(not configured)"
+    lines = []
+    async for m in client.iter_messages(entity, limit=limit):
+        if m.out:
+            who = "ME"
+        elif m.sender_id == bot_id:
+            who = "BOT(@tdsiitmbot)"
+        else:
+            sender = await m.get_sender()
+            name = getattr(sender, "first_name", None) or getattr(sender, "username", None) or f"USER_{m.sender_id}"
+            who = str(name)
+        lines.append(f"[{who} id={m.id}] {m.text or '<media>'}")
+    lines.reverse()
+    return "\n".join(lines)
+
+
+async def handle_task_message(
+    client,
+    cfg: dict,
+    state: dict,
+    chat_entity,
+    chat_label: str,
+    task_msg,
+    bot_id: int,
+    bot_entity=None,
+    p2_entity=None,
+) -> None:
     task_key = f"{chat_label}:{task_msg.id}"
-    if state.get("handled", {}).get(task_key):
+    prev_entry = state.get("handled", {}).get(task_key, {})
+    if prev_entry.get("status") in ("submitted", "accepted_or_replied", "noop", "max_retries_reached"):
         return
 
     WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
-    # Gather recent chat context (last 8 messages)
-    recent = []
-    async for m in client.iter_messages(chat_entity, limit=8):
-        who = "ME" if m.out else ("BOT" if m.sender_id == bot_id else f"USER_{m.sender_id}")
-        recent.append(f"[{who} id={m.id}] {m.text or '<media>'}")
-    recent.reverse()
+    recent_chat = await format_recent_context(client, chat_entity, bot_id, limit=10)
+    p2_context = await format_recent_context(client, p2_entity, bot_id, limit=15)
 
     # Download attachment if present on task_msg
     attached_info = ""
@@ -354,10 +414,11 @@ async def handle_task_message(client, cfg: dict, state: dict, chat_entity, chat_
                 image_bytes = p.read_bytes()
 
     base_context = (
-        f"CHAT: {chat_label}\n"
+        f"CURRENT CHAT: {chat_label}\n"
         f"TASK MESSAGE (id={task_msg.id}):\n{task_msg.text or '<no text>'}\n\n"
         f"ATTACHMENT: {attached_info or 'None'}\n\n"
-        f"RECENT CONTEXT:\n" + "\n".join(recent)
+        f"RECENT MESSAGES IN CURRENT CHAT:\n{recent_chat}\n\n"
+        f"P2_GROUP_CONTEXT (TDS P2 Group recent messages):\n{p2_context}"
     )
 
     max_retries = int(cfg.get("max_reply_retries", 3))
@@ -367,7 +428,25 @@ async def handle_task_message(client, cfg: dict, state: dict, chat_entity, chat_
     for attempt in range(1, max_retries + 1):
         log(f"[{chat_label}] Solving task id={task_msg.id} (attempt {attempt}/{max_retries})...")
         full_prompt = base_context + (f"\n\nPREVIOUS BOT FEEDBACK:\n{feedback_history}" if feedback_history else "")
-        reply_text = run_agent_loop(cfg, full_prompt, image_bytes=image_bytes)
+        act, payload = await run_agent_loop(
+            cfg,
+            full_prompt,
+            image_bytes=image_bytes,
+            client=client,
+            bot_entity=bot_entity or chat_entity,
+            p2_entity=p2_entity,
+        )
+        if act == "wait":
+            log(f"[{chat_label}] Task id={task_msg.id} waiting: {payload}")
+            state.setdefault("handled", {})[task_key] = {"status": "waiting", "at": datetime.now(timezone.utc).isoformat()}
+            save_state(state)
+            return
+        if act == "noop":
+            log(f"[{chat_label}] Task id={task_msg.id} ignored (noop): {payload}")
+            state.setdefault("handled", {})[task_key] = {"status": "noop", "at": datetime.now(timezone.utc).isoformat()}
+            save_state(state)
+            return
+        reply_text = payload
         if not reply_text:
             log("Empty reply from LLM; aborting.")
             break
@@ -400,26 +479,40 @@ async def handle_task_message(client, cfg: dict, state: dict, chat_entity, chat_
     save_state(state)
 
 
-async def poll_chat_once(client, cfg: dict, state: dict, chat_entity, chat_label: str, bot_id: int) -> None:
-    cutoff = datetime.now(timezone.utc) - timedelta(minutes=int(cfg.get("lookback_minutes", 20)))
+async def poll_chat_once(
+    client,
+    cfg: dict,
+    state: dict,
+    chat_entity,
+    chat_label: str,
+    bot_id: int,
+    bot_entity=None,
+    p2_entity=None,
+) -> None:
+    cutoff = datetime.now(timezone.utc) - timedelta(minutes=int(cfg.get("lookback_minutes", 90)))
     msgs = []
-    async for m in client.iter_messages(chat_entity, limit=15):
+    async for m in client.iter_messages(chat_entity, limit=20):
         msgs.append(m)
     msgs.reverse()  # oldest -> newest
 
-    # Find bot messages within lookback window that haven't been replied to by ME after them
-    last_my_id = max((m.id for m in msgs if m.out), default=0)
+    replied_to_ids = {m.reply_to.reply_to_msg_id for m in msgs if m.out and m.reply_to}
     for m in msgs:
         if m.sender_id == bot_id and not m.out and m.date >= cutoff:
-            # Skip simple status/ack messages if we already replied after this message
-            if m.id > last_my_id and not state.get("handled", {}).get(f"{chat_label}:{m.id}"):
-                # Ignore trivial greetings/notifications-ack unless it looks like a task or test
-                txt = (m.text or "").strip()
-                if not txt and not m.media:
-                    continue
-                if re.fullmatch(r"(notifications\s+(on|off).*|ok|done)", txt, re.I):
-                    continue
-                await handle_task_message(client, cfg, state, chat_entity, chat_label, m, bot_id)
+            if m.id in replied_to_ids:
+                continue
+            prev = state.get("handled", {}).get(f"{chat_label}:{m.id}", {})
+            if prev.get("status") in ("submitted", "accepted_or_replied", "noop", "max_retries_reached"):
+                continue
+            txt = (m.text or "").strip()
+            if not txt and not m.media:
+                continue
+            if re.fullmatch(r"(notifications\s+(on|off).*|ok|done)", txt, re.I):
+                continue
+            if looks_like_success(txt) and len(txt) < 160:
+                continue
+            await handle_task_message(
+                client, cfg, state, chat_entity, chat_label, m, bot_id, bot_entity=bot_entity, p2_entity=p2_entity
+            )
 
 
 def make_client(cfg: dict):
@@ -485,6 +578,7 @@ async def cmd_test(cfg: dict) -> None:
     log(f"Sent /test_agent (id={sent.id}). Waiting 8s for bot reply...")
     await asyncio.sleep(8)
 
+    p2 = await resolve_chat_entity(client, cfg.get("p2_group"))
     bot_msgs = []
     async for m in client.iter_messages(bot, min_id=sent.id, limit=5):
         if m.sender_id == bot.id and not m.out:
@@ -492,9 +586,7 @@ async def cmd_test(cfg: dict) -> None:
     bot_msgs.reverse()
     for m in bot_msgs:
         log(f"Received test task from @tdsiitmbot: {(m.text or '')[:160]}")
-        await handle_task_message(client, cfg, state, bot, "DM:@tdsiitmbot", m, bot.id)
-
-    p2 = await resolve_chat_entity(client, cfg.get("p2_group"))
+        await handle_task_message(client, cfg, state, bot, "DM:@tdsiitmbot", m, bot.id, bot_entity=bot, p2_entity=p2)
     if p2:
         log(f"Verified P2 group access: {getattr(p2, 'title', cfg.get('p2_group'))}")
     else:
@@ -508,10 +600,10 @@ async def cmd_poll(cfg: dict) -> None:
     state = load_state()
     bot = await client.get_entity(cfg.get("bot_username", "tdsiitmbot"))
 
-    await poll_chat_once(client, cfg, state, bot, "DM:@tdsiitmbot", bot.id)
     p2 = await resolve_chat_entity(client, cfg.get("p2_group"))
+    await poll_chat_once(client, cfg, state, bot, "DM:@tdsiitmbot", bot.id, bot_entity=bot, p2_entity=p2)
     if p2:
-        await poll_chat_once(client, cfg, state, p2, "P2_GROUP", bot.id)
+        await poll_chat_once(client, cfg, state, p2, "P2_GROUP", bot.id, bot_entity=bot, p2_entity=p2)
     await client.disconnect()
 
 
@@ -533,7 +625,7 @@ async def cmd_listen(cfg: dict) -> None:
             return
         label = "DM:@tdsiitmbot" if event.is_private else "P2_GROUP"
         entity = await event.get_chat()
-        await handle_task_message(client, cfg, state, entity, label, event.message, bot.id)
+        await handle_task_message(client, cfg, state, entity, label, event.message, bot.id, bot_entity=bot, p2_entity=p2)
 
     await client.run_until_disconnected()
 
