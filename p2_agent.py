@@ -198,7 +198,7 @@ Rules:
    - First check `P2_GROUP_CONTEXT` to see if you (`ME`) already posted your fragment. If NOT yet posted, call `send_to_p2_group` once to share your fragment clearly (e.g. `Fragment 3: <CODE>`) — and run any `/open@tdsiitmbot ...` command in the group if the instructions ask for it.
    - Then check `P2_GROUP_CONTEXT` for all teammates' numbered fragments. If ALL required fragments are present, reply with the exact `/answer ...` format in `1st-2nd-3rd` numerical order.
    - If teammates haven't shared their fragments yet, return `{"action": "wait", "thought": "Waiting for teammates' fragments in P2 group"}` (do NOT guess missing fragments!).
-4. If the message is purely an informational announcement requiring no reply (e.g., `GA6: open https://...` or `notifications on`), return `{"action": "noop", "thought": "Notification only"}`.
+4. If the message is purely an informational announcement, expired task, or status/error notice with no active question to solve (e.g., `GA6: open https://...`, `notifications on`, `No games available`, `Open a question from Games before sending an answer`), return `{"action": "noop", "thought": "Status/announcement only"}` — NEVER send `/open` or other commands repeatedly on error notices.
 5. Return ONLY a single valid JSON object (not an array) in one of these shapes:
    - Call a tool: {"action": "tool", "tool": "run_python|run_shell|fetch_url|write_file|read_file|send_to_p2_group|send_to_bot_dm", "args": {...}, "thought": "brief reason"}
    - Send final reply to the task message: {"action": "reply", "reply_text": "exact concise answer", "thought": "why it is verified"}
