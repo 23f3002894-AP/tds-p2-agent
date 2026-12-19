@@ -630,13 +630,45 @@ async def cmd_listen(cfg: dict) -> None:
     await client.run_until_disconnected()
 
 
+async def cmd_watch(cfg: dict, interval_s: int = 210, duration_min: int = 0) -> None:
+    if duration_min <= 0:
+        await cmd_poll(cfg)
+        return
+
+    deadline = time.time() + duration_min * 60
+    client = make_client(cfg)
+    await client.start()
+    state = load_state()
+    bot = await client.get_entity(cfg.get("bot_username", "tdsiitmbot"))
+    p2 = await resolve_chat_entity(client, cfg.get("p2_group"))
+    log(f"Watching every {interval_s}s for {duration_min} min...")
+
+    try:
+        while time.time() < deadline:
+            try:
+                await poll_chat_once(client, cfg, state, bot, "DM:@tdsiitmbot", bot.id, bot_entity=bot, p2_entity=p2)
+                if p2:
+                    await poll_chat_once(client, cfg, state, p2, "P2_GROUP", bot.id, bot_entity=bot, p2_entity=p2)
+            except Exception as exc:
+                log(f"Watch poll error (continuing): {exc}")
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                break
+            await asyncio.sleep(min(interval_s, remaining))
+    finally:
+        await client.disconnect()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="TDS Project 2 Telegram AI Agent")
     g = parser.add_mutually_exclusive_group(required=True)
     g.add_argument("--setup", action="store_true", help="Login once locally to generate Telegram StringSession")
     g.add_argument("--test", action="store_true", help="Send /test_agent to @tdsiitmbot and verify")
     g.add_argument("--poll", action="store_true", help="Poll once for recent tasks (GitHub Actions 24x7 mode)")
+    g.add_argument("--watch", action="store_true", help="Poll repeatedly every --interval seconds for --duration minutes")
     g.add_argument("--listen", action="store_true", help="Listen continuously in real time")
+    parser.add_argument("--interval", type=int, default=210, help="Seconds between checks in --watch mode (default: 210)")
+    parser.add_argument("--duration", type=int, default=0, help="Total minutes for --watch mode (0 = single poll)")
     args = parser.parse_args()
 
     cfg = load_config()
@@ -647,6 +679,8 @@ def main() -> None:
             asyncio.run(cmd_test(cfg))
         elif args.poll:
             asyncio.run(cmd_poll(cfg))
+        elif args.watch:
+            asyncio.run(cmd_watch(cfg, interval_s=args.interval, duration_min=args.duration))
         elif args.listen:
             asyncio.run(cmd_listen(cfg))
     except Exception as exc:
