@@ -4,11 +4,20 @@ on:
   schedule:
     - cron: '*/5 * * * *'
   workflow_dispatch:
+    inputs:
+      duration_minutes:
+        description: 'Minutes to keep polling every 3.5 min (0 = single check)'
+        required: false
+        default: '0'
+
+concurrency:
+  group: p2-agent-session
+  cancel-in-progress: false
 
 jobs:
   run-p2-agent:
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    timeout-minutes: 365
     steps:
       - uses: actions/checkout@v4
 
@@ -36,4 +45,5 @@ jobs:
           LLM_PROVIDER: ${{ secrets.LLM_PROVIDER }}
           LLM_MODEL: ${{ secrets.LLM_MODEL }}
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
-        run: python p2_agent.py --poll
+          WATCH_DURATION: ${{ github.event.inputs.duration_minutes || '0' }}
+        run: python p2_agent.py --watch --interval 210 --duration "$WATCH_DURATION"
